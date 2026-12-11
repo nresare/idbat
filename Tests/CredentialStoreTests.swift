@@ -5,6 +5,15 @@ import Security
 @main
 enum CredentialStoreTests {
     static func main() throws {
+        let es256 = try PasskeyAlgorithm.select(from: [-7])
+        let legacy = try PasskeyAlgorithm.stored(nil)
+        precondition(es256 == .es256 && legacy == .es256)
+        if #available(macOS 26.0, *) {
+            let mlDSA65 = try PasskeyAlgorithm.select(from: [-49])
+            let mixed = try PasskeyAlgorithm.select(from: [-7, -49])
+            let saved = try PasskeyAlgorithm.stored("ML-DSA-65")
+            precondition(mlDSA65 == .mlDSA65 && mixed == .es256 && saved == .mlDSA65)
+        }
         let keyID = Data([1, 2, 3])
         let staleID = Data([4, 5, 6])
         let unknownID = Data([7, 8, 9])
@@ -27,17 +36,30 @@ enum CredentialStoreTests {
         precondition(stored.metadata == metadata)
         precondition(stored.identity?.userHandle == metadata.userHandle)
         precondition(stored.hasKey)
+        precondition(stored.algorithm == "ES256")
+
+        // The catalog preserves explicitly recorded algorithms.
+        var metadataWithAlgorithm = metadata
+        metadataWithAlgorithm.algorithm = "EdDSA"
+        let encodedWithAlgorithm = try JSONEncoder().encode(metadataWithAlgorithm)
+        let recordsWithAlgorithm = CredentialStore.merge(attributes: [[
+            kSecAttrAccount as String: keyID.base64EncodedString(),
+            kSecAttrGeneric as String: encodedWithAlgorithm,
+        ]], identities: [])
+        precondition(recordsWithAlgorithm.first?.algorithm == "EdDSA")
 
         // Existing keys without metadata get their names from the AutoFill index.
         let oldAttributes = [[kSecAttrAccount as String: keyID.base64EncodedString()]]
         let oldKey = CredentialStore.merge(attributes: oldAttributes, identities: [identity])
         precondition(oldKey.count == 1)
         precondition(oldKey[0].userName == "alice" && oldKey[0].hasKey)
+        precondition(oldKey[0].algorithm == "ES256")
 
         // A stale AutoFill entry must remain visible for a deletion retry.
         let combined = CredentialStore.merge(attributes: attributes, identities: [identity, staleIdentity])
         precondition(combined.count == 3)
         precondition(combined.first { $0.credentialID == staleID }?.hasKey == false)
+        precondition(combined.first { $0.credentialID == staleID }?.algorithm == nil)
         precondition(combined.first { $0.credentialID == keyID }?.metadata == metadata)
 
         // Missing or malformed metadata must not hide a deletable key.

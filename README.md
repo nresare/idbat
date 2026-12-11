@@ -25,7 +25,7 @@ xcodebuild -project idbat.xcodeproj -scheme idbat \
 
 ## Current design
 
-- Registration and assertion use ES256 (P-256 with SHA-256).
+- Registration uses the first supported algorithm offered by the website. idbat supports ES256 (P-256 with SHA-256) and, on macOS 26 or later, experimental ML-DSA-65 (COSE `-49`). Assertions use the algorithm saved with the credential. Older credentials without algorithm metadata use ES256.
 - Private keys are generated and used in the Secure Enclave. The local, device-only Keychain stores their encrypted representations, not raw private keys. Registration and authentication require a Mac with an available Secure Enclave; there is no software-key fallback.
 - The extension asks macOS to verify the user before it creates or uses a key. Touch ID or the Mac password may be used. Secure Enclave keys also require user presence through their access-control policy. Sign-in starts verification automatically when the provider interface appears.
 - Credentials use `none` attestation and a zero signature counter.
@@ -40,3 +40,18 @@ This is for testing with disposable accounts. There is no migration, recovery, s
 Apple's credential provider flow currently appears to require the WebAuthn backup eligibility and backup state flags to be set. This prototype sets both flags, even though its device-bound keys have no backup. **The flags therefore do not accurately describe the key's storage.** Resolving that platform limitation is required before presenting this as a trustworthy device-bound passkey provider.
 
 Building and running the extension requires a configured developer team. To check the complete flow, use a signed build and verify both registration and authentication in Safari.
+
+## Test ML-DSA-65 in Chrome and Safari
+
+1. Build and run the signed app and enable its AutoFill provider on macOS 26 or later.
+2. Run `node Tests/mldsa65-test-site.mjs` with Node.js 24.22 or later, then open [the local test site](http://localhost:8765) in Chrome.
+3. Click **Register** and choose idbat. The server accepts only the ML-DSA-65 COSE key produced by idbat. Confirm the passkey appears in the app with the **ML-DSA-65** label.
+4. Open the same URL in Safari and click **Sign in**. The page reports success after the server verifies the ML-DSA-65 assertion signature. Keep the server running between the two steps, since it stores the test registration in memory.
+
+On the tested Safari setup, registration delivered ES256 to idbat even though the website offered only ML-DSA-65. Registering in Chrome and signing in with that credential in Safari worked.
+
+If the site reports ES256, check which COSE IDs macOS delivered to the provider and which one idbat selected:
+
+```sh
+/usr/bin/log show --last 5m --style compact --predicate 'subsystem == "re.noa.idbat.provider" AND category == "registration"'
+```

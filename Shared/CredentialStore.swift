@@ -21,6 +21,8 @@ struct CredentialMetadata: Codable, Equatable {
     let createdAt: Date
     // Missing on older credentials, which registered with both backup flags set.
     let backupEligible: Bool?
+    // Older credentials were all registered with ES256.
+    var algorithm: String? = nil
 
     func identity(credentialID: Data) -> ASPasskeyCredentialIdentity {
         ASPasskeyCredentialIdentity(
@@ -42,6 +44,7 @@ struct StoredCredential: Identifiable {
     var id: String { credentialID.base64EncodedString() }
     var relyingParty: String { metadata?.relyingParty ?? identity?.relyingPartyIdentifier ?? "Unknown website" }
     var userName: String { displayName(metadata?.userName ?? identity?.userName ?? "Unknown account") }
+    var algorithm: String? { metadata?.algorithm ?? (hasKey ? "ES256" : nil) }
 }
 
 /// Account names come from websites. Remove control, formatting and line

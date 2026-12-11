@@ -53,6 +53,11 @@ private struct CredentialListView: View {
                             HStack {
                                 Text(String(credential.id.prefix(12)))
                                     .font(.system(.caption, design: .monospaced))
+                                if let algorithm = credential.algorithm {
+                                    Text(algorithm)
+                                        .font(.caption)
+                                        .accessibilityLabel("Algorithm: \(algorithm)")
+                                }
                                 if let date = credential.metadata?.createdAt {
                                     Text(date, style: .date).font(.caption)
                                 }
