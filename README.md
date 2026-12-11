@@ -1,20 +1,36 @@
 # idbat
 
 idbat is an Open Source passkey credential provider for macOS.
-Unlike the passkey mechanism built into macOS the created passkeys are tied to the secure enclave on the local machine.
+Unlike the passkey mechanism built into macOS, the created passkeys are tied to the secure enclave on the local machine.
 
-This means that if the hardware is lost or broken, your passkeys will also be lost. Please do not depend on passkeys
-managed by idbat if you don't have a different way to restore access.
+## Using the software
 
-## Build and try it
+If you have downloaded idbat.app from https://github.com/nresare/idbat/releases use the following steps:
 
-1. Open `idbat.xcodeproj` in Xcode 27 or later.
-2. Choose your Apple Developer team for **both** the `idbat` and `IdbatProvider` targets under Signing & Capabilities. Change the bundle IDs if `re.noa.idbat` and `re.noa.idbat.provider` do not belong to your team. Keep the provider ID under the app ID. Both targets use Keychain Sharing with the group `$(AppIdentifierPrefix)re.noa.idbat.provider`; if you change the provider's bundle ID, update that group in both entitlements files to match.
-3. Build and run the `idbat` scheme on your Mac.
-4. Enable **idbat Passkeys** in System Settings → General → AutoFill & Passwords (the exact location varies by macOS version). The app has a button to open credential provider settings.
-5. In Safari, visit [webauthn.io](https://webauthn.io), enter a test username, and choose **Register**. Select idbat as the passkey provider, then approve the local authentication prompt.
-6. Try **Authenticate** with the same username. Safari should offer the idbat credential.
-7. Open idbat to see saved credentials. The list refreshes when the app becomes active, or when you click **Refresh**. Use the trash button to delete a credential's local key and AutoFill entry. This does not remove the passkey registration from the website; manage that separately in the website's account settings.
+1. Copy the idbat application to your Applications folder
+2. Start the application
+3. Click the `Open AutoFill settings` button to access the System Settings AutoFill & Passwords pane
+4. Under `AutoFill from` enable idbat
+
+## Things to be aware of
+
+- There is no backup. I can not stress this enough. If your mac breaks or is lost, your keys are gone.
+  Please do not depend on passkeys managed by idbat if you don't have a different way to authenticate as well.
+- My testing indicates that latest Safari has a bug that that makes it such that when registering a key, its algorithm will be
+  ES256, regardless of the preferences of the Relying Party. If you register your keys using another web browser, Safari will
+  happily use them. If you start the idbat application, you can see the algorithm for each key.
+
+## Building 
+
+1. These steps require an active Apple developer license, as autocomplete extensions are required to be signed by an Apple
+   issued identity. 
+2. Open `idbat.xcodeproj` in Xcode 27 or later.
+3. Choose your Apple Developer team for **both** the `idbat` and `IdbatProvider` targets under Signing & Capabilities. Change
+   the bundle IDs if `re.noa.idbat` and `re.noa.idbat.provider` do not belong to your team. Keep the provider ID under the
+   app ID. Both targets use Keychain Sharing with the group `$(AppIdentifierPrefix)re.noa.idbat.provider`; if you change the
+   provider's bundle ID, update that group in both entitlements files to match.
+4. Build and run the `idbat` scheme on your Mac.
+5. Enable AutoFill from idbat in System settings as descibed above
 
 You can verify the project compiles without signing with:
 
@@ -23,23 +39,19 @@ xcodebuild -project idbat.xcodeproj -scheme idbat \
   -derivedDataPath /tmp/idbat-derived CODE_SIGNING_ALLOWED=NO build
 ```
 
-## Current design
+## Some details on the design
 
-- Registration uses the first supported algorithm offered by the website. idbat supports ES256 (P-256 with SHA-256), experimental ML-DSA-65 (COSE `-49`) and ML-DSA-87 (COSE `-50`) on macOS 26 or later, and experimental ES384 (P-384 with SHA-384, COSE `-35`) on macOS 26.6 or later with Secure Enclave P-384 support. Assertions use the algorithm saved with the credential. Older credentials without algorithm metadata use ES256.
-- Private keys are generated and used in the Secure Enclave. The local, device-only Keychain stores encrypted representations for ES256 and ML-DSA and holds the ES384 key as a Secure Enclave `SecKey` item. Registration and authentication require a Mac with an available Secure Enclave; there is no software-key fallback.
+- Registration uses the first supported algorithm offered by the website. idbat supports ES256 (P-256 with SHA-256), ML-DSA-65 (COSE `-49`) and ML-DSA-87 (COSE `-50`), and ES384 (P-384 with SHA-384, COSE `-35`) on macOS 26.6 or later.
+- Private keys are generated and used in the Secure Enclave. Registration and authentication require a Mac with an available Secure Enclave; there is no software-key fallback. The key material is encrypted by the secure enclave and stored in the macOS keychain. When a signature is required from a private key, the secure enclave decrypts the key into its own memory and generates the signature. This way, sensitive key material is never accessible outside of the secure enclave but the number of credentials stored is limited by the capacity of the macOS keychain, so storage should not become an issue.
 - The extension asks macOS to verify the user before it creates or uses a key. Touch ID or the Mac password may be used. Secure Enclave keys also require user presence through their access-control policy. Sign-in starts verification automatically when the provider interface appears.
-- Credentials use `none` attestation and a zero signature counter.
+- This app don't use the signature counter mechanism in the Passkey standard, as it is a bit fiddly to get right and the 
+  probability that has extracted key material from your secure enclave is pretty low anyway.
+- The authenticator attestation mechanism in the Passkey standard is not used
 - The provider saves credential metadata in `ASCredentialIdentityStore` so Safari can find the passkey again.
 - The app and extension share a Keychain access group. Website, account, user handle, and creation date are saved as attributes alongside each encrypted key representation. Listing credentials reads attributes only. AutoFill entries with missing keys are also shown so they can be removed. Existing keys without saved metadata use AutoFill names when available on macOS 14.4 or later; otherwise they appear with an unknown website/account.
 - When a sign-in request reaches idbat without a matching local key, the provider shows **Passkey not found**. Closing that message returns a credential-not-found error to macOS. If Safari does not invoke idbat, the browser and website control the failure indication.
 
-## Important prototype limitations
-
-This is for testing with disposable accounts. There is no migration, recovery, security review, or protection against orphaned keys if a website rejects a registration after the extension finishes. Deletion is permanent; keep another way to sign in.
-
-Apple's credential provider flow currently appears to require the WebAuthn backup eligibility and backup state flags to be set. This prototype sets both flags, even though its device-bound keys have no backup. **The flags therefore do not accurately describe the key's storage.** Resolving that platform limitation is required before presenting this as a trustworthy device-bound passkey provider.
-
-Building and running the extension requires a configured developer team. Use a signed build and the browser test below to verify registration and sign-in.
+Apple's credential provider flow requires the WebAuthn backup eligibility and backup state flags to be set, so from the point of view of a Relying Party the Passkey is being described as backed up and not device-bound, even though any idbat key is device-bound and have no backup. If anyone at Apple would like to address this, please be my guest :)
 
 ## Verify passkey signatures with the local test server
 
