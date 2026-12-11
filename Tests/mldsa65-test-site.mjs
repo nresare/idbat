@@ -2,13 +2,19 @@ import assert from 'node:assert/strict';
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { createServer } from 'node:http';
 
-const port = 8765;
+const port = Number(process.env.IDBAT_TEST_PORT ?? 8765);
+assert(Number.isInteger(port) && port > 0 && port <= 65535, 'Invalid IDBAT_TEST_PORT.');
 const rpId = 'localhost';
 const origin = `http://${rpId}:${port}`;
-const es384Probe = process.argv.includes('--es384');
-const algorithm = es384Probe ? -35 : -49;
-const testLabel = es384Probe ? 'ES384 (-35) propagation probe' : 'ML-DSA-65 (-49) test';
-const offeredLabel = es384Probe ? 'ES384 (-35)' : 'ML-DSA-65 (-49)';
+const es384 = process.argv.includes('--es384');
+const mlDSA87 = process.argv.includes('--mldsa87');
+assert(!(es384 && mlDSA87), 'Select only one algorithm.');
+const mlDSA = mlDSA87
+    ? { id: -50, name: 'ML-DSA-87', keyType: 'ml-dsa-87', keySize: 2592 }
+    : { id: -49, name: 'ML-DSA-65', keyType: 'ml-dsa-65', keySize: 1952 };
+const algorithm = es384 ? -35 : mlDSA.id;
+const algorithmName = es384 ? 'ES384' : mlDSA.name;
+const offeredLabel = `${algorithmName} (${algorithm})`;
 const sha256 = data => createHash('sha256').update(data).digest();
 const encode = data => Buffer.from(data).toString('base64url');
 const decode = data => Buffer.from(data, 'base64url');
@@ -18,10 +24,10 @@ let credential;
 
 const page = `<!doctype html>
 <meta charset="utf-8">
-<title>idbat ${testLabel}</title>
-<h1>idbat ${testLabel}</h1>
+<title>idbat ${offeredLabel} test</title>
+<h1>idbat ${offeredLabel} test</h1>
 <button id="register">Register</button>
-${es384Probe ? '' : '<button id="signin">Sign in</button>'}
+<button id="signin">Sign in</button>
 <pre id="result" role="status"></pre>
 <script>
 const decode = value => Uint8Array.from(
@@ -44,7 +50,7 @@ async function run(action) {
     const buttons = document.querySelectorAll('button');
     buttons.forEach(button => button.disabled = true);
     try {
-        result.textContent = 'Waiting for Safari…';
+        result.textContent = 'Waiting for the browser…';
         const options = await request('/options/' + action);
         options.challenge = decode(options.challenge);
         let passkey;
@@ -70,7 +76,7 @@ async function run(action) {
     }
 }
 document.querySelector('#register').onclick = () => run('register');
-document.querySelector('#signin')?.addEventListener('click', () => run('signin'));
+document.querySelector('#signin').onclick = () => run('signin');
 </script>`;
 
 function options(action) {
@@ -131,6 +137,26 @@ function readCOSEKey(bytes) {
     return fields;
 }
 
+function importPublicKey(cose) {
+    if (es384) {
+        assert.equal(cose.get(1), 2, 'ES384 requires a COSE EC2 key.');
+        assert.equal(cose.get(-1), 2, 'ES384 requires the P-384 curve.');
+        assert(!cose.has(-4), 'An EC2 public key must not contain a private key.');
+        const x = cose.get(-2);
+        const y = cose.get(-3);
+        assert([x, y].every(value => Buffer.isBuffer(value) && value.length === 48),
+            'Expected two 48-byte P-384 coordinates.');
+        return createPublicKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-384', x: encode(x), y: encode(y) } });
+    }
+
+    assert.equal(cose.get(1), 7, `${mlDSA.name} requires a COSE AKP key (key type 7).`);
+    assert(!cose.has(-2), 'An AKP public key must not contain a private key.');
+    const key = cose.get(-1);
+    assert(Buffer.isBuffer(key) && key.length === mlDSA.keySize,
+        `Expected a ${mlDSA.keySize}-byte ${mlDSA.name} public key.`);
+    return createPublicKey({ key, format: 'raw-public', asymmetricKeyType: mlDSA.keyType });
+}
+
 function finish(action, { id, clientData, authData, signature }) {
     const challenge = challenges.get(action);
     challenges.delete(action);
@@ -151,25 +177,14 @@ function finish(action, { id, clientData, authData, signature }) {
         const returnedAlgorithm = cose.get(3);
         const algorithmLabel = returnedAlgorithm === -7 ? 'ES256 (-7)' : String(returnedAlgorithm);
         assert(returnedAlgorithm === algorithm, `The site offered only ${offeredLabel}, but the returned key uses ${algorithmLabel}.`);
-        if (es384Probe) {
-            return { message: 'The returned key reports ES384 (-35). This probe only checks the algorithm identifier.' };
-        }
-        assert.equal(cose.get(1), 7, 'ML-DSA-65 requires a COSE AKP key (key type 7).');
-        assert(!cose.has(-2), 'An AKP public key must not contain a private key.');
-        const rawPublicKey = cose.get(-1);
-        assert(Buffer.isBuffer(rawPublicKey) && rawPublicKey.length === 1952,
-            'Expected a 1952-byte ML-DSA-65 public key.');
-        const publicKey = createPublicKey({
-            key: rawPublicKey, format: 'raw-public', asymmetricKeyType: 'ml-dsa-65',
-        });
-        credential = { id, publicKey };
-        return { message: 'Registered ML-DSA-65 (COSE -49).' };
+        credential = { id, publicKey: importPublicKey(cose) };
+        return { message: `Registered ${offeredLabel}.` };
     }
 
     assert(credential && credential.id === id, 'Unknown credential.');
-    assert(verify(null, Buffer.concat([data, sha256(clientBytes)]), credential.publicKey, decode(signature)),
-        'ML-DSA-65 signature verification failed.');
-    return { message: 'Signed in. ML-DSA-65 signature verified.' };
+    assert(verify(es384 ? 'sha384' : null, Buffer.concat([data, sha256(clientBytes)]),
+        credential.publicKey, decode(signature)), `${algorithmName} signature verification failed.`);
+    return { message: `Signed in. ${algorithmName} signature verified.` };
 }
 
 createServer(async (req, res) => {

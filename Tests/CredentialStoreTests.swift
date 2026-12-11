@@ -8,11 +8,18 @@ enum CredentialStoreTests {
         let es256 = try PasskeyAlgorithm.select(from: [-7])
         let legacy = try PasskeyAlgorithm.stored(nil)
         precondition(es256 == .es256 && legacy == .es256)
+        if #available(macOS 26.6, *) {
+            let es384 = try PasskeyAlgorithm.select(from: [-35])
+            let saved = try PasskeyAlgorithm.stored("ES384")
+            precondition(es384 == .es384 && saved == .es384)
+        }
         if #available(macOS 26.0, *) {
             let mlDSA65 = try PasskeyAlgorithm.select(from: [-49])
+            let mlDSA87 = try PasskeyAlgorithm.select(from: [-50])
             let mixed = try PasskeyAlgorithm.select(from: [-7, -49])
             let saved = try PasskeyAlgorithm.stored("ML-DSA-65")
             precondition(mlDSA65 == .mlDSA65 && mixed == .es256 && saved == .mlDSA65)
+            precondition(mlDSA87 == .mlDSA87)
         }
         let keyID = Data([1, 2, 3])
         let staleID = Data([4, 5, 6])

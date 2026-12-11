@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import LocalAuthentication
 import Security
 
 enum CredentialStoreError: LocalizedError {
@@ -60,6 +61,62 @@ func displayName(_ userName: String) -> String {
 /// attributes; it never loads the encrypted key representations.
 enum CredentialStore {
     private static let service = "is.idbat.passkeys.secure-enclave"
+    private static let es384TagPrefix = Data("is.idbat.passkeys.es384.".utf8)
+
+    private static func es384KeyQuery(credentialID: Data) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassKey,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrApplicationTag as String: es384TagPrefix + credentialID,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+    }
+
+    static func createES384Key(
+        credentialID: Data, accessControl: SecAccessControl, authenticationContext: LAContext
+    ) throws -> SecKey {
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 384,
+            kSecAttrTokenID as String: kSecAttrTokenIDSecureEnclave,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecUseAuthenticationContext as String: authenticationContext,
+            kSecPrivateKeyAttrs as String: [
+                kSecAttrApplicationTag as String: es384TagPrefix + credentialID,
+                kSecAttrIsPermanent as String: true,
+                kSecAttrAccessControl as String: accessControl,
+            ],
+        ]
+        var error: Unmanaged<CFError>?
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
+            if let error { throw error.takeRetainedValue() as Error }
+            throw CredentialStoreError.missingKey
+        }
+        return key
+    }
+
+    static func loadES384Key(credentialID: Data, authenticationContext: LAContext) throws -> SecKey {
+        var query = es384KeyQuery(credentialID: credentialID)
+        query[kSecUseAuthenticationContext as String] = authenticationContext
+        query[kSecReturnRef as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { throw CredentialStoreError.missingKey }
+        guard status == errSecSuccess else { throw CredentialStoreError.keychain(status) }
+        guard let result, CFGetTypeID(result) == SecKeyGetTypeID() else {
+            throw CredentialStoreError.missingKey
+        }
+        return result as! SecKey
+    }
+
+    static func deleteES384Key(credentialID: Data) throws {
+        let status = SecItemDelete(es384KeyQuery(credentialID: credentialID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw CredentialStoreError.keychain(status)
+        }
+    }
 
     private static var baseQuery: [String: Any] {
         [
@@ -119,6 +176,8 @@ enum CredentialStore {
     }
 
     static func deleteKey(credentialID: Data) throws {
+        // Remove a separately stored ES384 key before removing its catalog entry.
+        try deleteES384Key(credentialID: credentialID)
         var query = baseQuery
         query[kSecAttrAccount as String] = credentialID.base64EncodedString()
         let status = SecItemDelete(query as CFDictionary)

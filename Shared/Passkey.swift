@@ -8,6 +8,7 @@ import Security
 enum PasskeyError: LocalizedError {
     case unsupportedAlgorithm
     case invalidPublicKey
+    case signingFailed
     case invalidIdentity
     case secureEnclaveUnavailable
     case accessControlCreationFailed
@@ -17,6 +18,7 @@ enum PasskeyError: LocalizedError {
         switch self {
         case .unsupportedAlgorithm: "No supported passkey algorithm is available for this request."
         case .invalidPublicKey: "The generated public key has an unexpected format."
+        case .signingFailed: "The Secure Enclave could not sign the passkey request."
         case .invalidIdentity: "The system did not provide a passkey identity."
         case .secureEnclaveUnavailable: "This Mac does not have an available Secure Enclave."
         case .accessControlCreationFailed: "Could not configure Secure Enclave key protection."
@@ -27,19 +29,25 @@ enum PasskeyError: LocalizedError {
 
 enum PasskeyAlgorithm: String {
     case es256 = "ES256"
+    case es384 = "ES384"
     case mlDSA65 = "ML-DSA-65"
+    case mlDSA87 = "ML-DSA-87"
 
     var coseID: Int {
         switch self {
         case .es256: -7
+        case .es384: -35
         case .mlDSA65: -49
+        case .mlDSA87: -50
         }
     }
 
     static func select(from offered: [Int]) throws -> Self {
         for id in offered {
             if id == Self.es256.coseID { return .es256 }
+            if #available(macOS 26.6, *), id == Self.es384.coseID { return .es384 }
             if #available(macOS 26.0, *), id == Self.mlDSA65.coseID { return .mlDSA65 }
+            if #available(macOS 26.0, *), id == Self.mlDSA87.coseID { return .mlDSA87 }
         }
         throw PasskeyError.unsupportedAlgorithm
     }
@@ -52,7 +60,7 @@ enum PasskeyAlgorithm: String {
 }
 
 /// New keys are generated and used inside the Secure Enclave. The Keychain
-/// stores an encrypted representation usable only by this device's enclave.
+/// stores an encrypted representation or a reference to a Secure Enclave key.
 enum Passkey {
     private static let logger = Logger(subsystem: "re.noa.idbat.provider", category: "registration")
     // UP, UV, BE, BS, AT. Clearing the backup flags causes macOS to reject
@@ -97,7 +105,10 @@ enum Passkey {
             }
             throw PasskeyError.accessControlCreationFailed
         }
-        let key = try makeKey(algorithm, accessControl: accessControl, authenticationContext: authenticationContext)
+        let key = try makeKey(
+            algorithm, credentialID: credentialID, accessControl: accessControl,
+            authenticationContext: authenticationContext
+        )
 
         var authData = Data(SHA256.hash(data: Data(rpID.utf8)))
         authData.append(registrationFlags)
@@ -113,18 +124,20 @@ enum Passkey {
             (CBOR.text("attStmt"), CBOR.map([])),
             (CBOR.text("authData"), CBOR.bytes(authData)),
         ])
-        try CredentialStore.save(
-            key.representation,
-            credentialID: credentialID,
-            metadata: CredentialMetadata(
-                relyingParty: rpID,
-                userName: requestedIdentity.userName,
-                userHandle: requestedIdentity.userHandle,
-                createdAt: Date(),
-                backupEligible: registrationFlags & 0x08 != 0,
-                algorithm: algorithm.rawValue
-            )
+        let metadata = CredentialMetadata(
+            relyingParty: rpID,
+            userName: requestedIdentity.userName,
+            userHandle: requestedIdentity.userHandle,
+            createdAt: Date(),
+            backupEligible: registrationFlags & 0x08 != 0,
+            algorithm: algorithm.rawValue
         )
+        do {
+            try CredentialStore.save(key.representation, credentialID: credentialID, metadata: metadata)
+        } catch {
+            if algorithm == .es384 { try CredentialStore.deleteES384Key(credentialID: credentialID) }
+            throw error
+        }
 
         let identity = ASPasskeyCredentialIdentity(
             relyingPartyIdentifier: rpID,
@@ -173,35 +186,70 @@ enum Passkey {
     }
 
     private static func makeKey(
-        _ algorithm: PasskeyAlgorithm, accessControl: SecAccessControl, authenticationContext: LAContext
+        _ algorithm: PasskeyAlgorithm, credentialID: Data, accessControl: SecAccessControl,
+        authenticationContext: LAContext
     ) throws -> (representation: Data, publicCOSEKey: Data) {
         switch algorithm {
         case .es256:
             let key = try SecureEnclave.P256.Signing.PrivateKey(
                 accessControl: accessControl, authenticationContext: authenticationContext
             )
-            let publicKey = key.publicKey.x963Representation
-            guard publicKey.count == 65, publicKey.first == 0x04 else {
-                throw PasskeyError.invalidPublicKey
+            return (key.dataRepresentation, try ecPublicCOSEKey(
+                key.publicKey.x963Representation, algorithm: algorithm, curve: 1, coordinateSize: 32
+            ))
+        case .es384:
+            let key = try CredentialStore.createES384Key(
+                credentialID: credentialID, accessControl: accessControl, authenticationContext: authenticationContext
+            )
+            do {
+                guard let publicKey = SecKeyCopyPublicKey(key),
+                      let bytes = SecKeyCopyExternalRepresentation(publicKey, nil) else {
+                    throw PasskeyError.invalidPublicKey
+                }
+                return (credentialID, try ecPublicCOSEKey(
+                    bytes as Data, algorithm: algorithm, curve: 2, coordinateSize: 48
+                ))
+            } catch {
+                try CredentialStore.deleteES384Key(credentialID: credentialID)
+                throw error
             }
-            return (key.dataRepresentation, CBOR.map([
-                (CBOR.int(1), CBOR.int(2)), // EC2 key type
-                (CBOR.int(3), CBOR.int(algorithm.coseID)),
-                (CBOR.int(-1), CBOR.int(1)), // P-256
-                (CBOR.int(-2), CBOR.bytes(Data(publicKey[1..<33]))),
-                (CBOR.int(-3), CBOR.bytes(Data(publicKey[33..<65]))),
-            ]))
         case .mlDSA65:
             guard #available(macOS 26.0, *) else { throw PasskeyError.unsupportedAlgorithm }
             let key = try SecureEnclave.MLDSA65.PrivateKey(
                 accessControl: accessControl, authenticationContext: authenticationContext
             )
-            return (key.dataRepresentation, CBOR.map([
-                (CBOR.int(1), CBOR.int(7)), // AKP key type (RFC 9964)
-                (CBOR.int(3), CBOR.int(algorithm.coseID)),
-                (CBOR.int(-1), CBOR.bytes(key.publicKey.rawRepresentation)),
-            ]))
+            return (key.dataRepresentation, akpPublicCOSEKey(key.publicKey.rawRepresentation, algorithm: algorithm))
+        case .mlDSA87:
+            guard #available(macOS 26.0, *) else { throw PasskeyError.unsupportedAlgorithm }
+            let key = try SecureEnclave.MLDSA87.PrivateKey(
+                accessControl: accessControl, authenticationContext: authenticationContext
+            )
+            return (key.dataRepresentation, akpPublicCOSEKey(key.publicKey.rawRepresentation, algorithm: algorithm))
         }
+    }
+
+    private static func akpPublicCOSEKey(_ bytes: Data, algorithm: PasskeyAlgorithm) -> Data {
+        CBOR.map([
+            (CBOR.int(1), CBOR.int(7)), // AKP key type (RFC 9964)
+            (CBOR.int(3), CBOR.int(algorithm.coseID)),
+            (CBOR.int(-1), CBOR.bytes(bytes)),
+        ])
+    }
+
+    private static func ecPublicCOSEKey(
+        _ bytes: Data, algorithm: PasskeyAlgorithm, curve: Int, coordinateSize: Int
+    ) throws -> Data {
+        let yStart = 1 + coordinateSize
+        guard bytes.count == yStart + coordinateSize, bytes.first == 0x04 else {
+            throw PasskeyError.invalidPublicKey
+        }
+        return CBOR.map([
+            (CBOR.int(1), CBOR.int(2)), // EC2 key type
+            (CBOR.int(3), CBOR.int(algorithm.coseID)),
+            (CBOR.int(-1), CBOR.int(curve)),
+            (CBOR.int(-2), CBOR.bytes(Data(bytes[1..<yStart]))),
+            (CBOR.int(-3), CBOR.bytes(Data(bytes[yStart...]))),
+        ])
     }
 
     private static func sign(
@@ -216,9 +264,27 @@ enum Passkey {
                 dataRepresentation: keyRepresentation, authenticationContext: authenticationContext
             )
             return try key.signature(for: data).derRepresentation
+        case .es384:
+            let key = try CredentialStore.loadES384Key(
+                credentialID: keyRepresentation, authenticationContext: authenticationContext
+            )
+            var error: Unmanaged<CFError>?
+            guard let signature = SecKeyCreateSignature(
+                key, .ecdsaSignatureMessageX962SHA384, data as CFData, &error
+            ) else {
+                if let error { throw error.takeRetainedValue() as Error }
+                throw PasskeyError.signingFailed
+            }
+            return signature as Data
         case .mlDSA65:
             guard #available(macOS 26.0, *) else { throw PasskeyError.unsupportedAlgorithm }
             let key = try SecureEnclave.MLDSA65.PrivateKey(
+                dataRepresentation: keyRepresentation, authenticationContext: authenticationContext
+            )
+            return try key.signature(for: data)
+        case .mlDSA87:
+            guard #available(macOS 26.0, *) else { throw PasskeyError.unsupportedAlgorithm }
+            let key = try SecureEnclave.MLDSA87.PrivateKey(
                 dataRepresentation: keyRepresentation, authenticationContext: authenticationContext
             )
             return try key.signature(for: data)
